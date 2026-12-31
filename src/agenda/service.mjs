@@ -1,3 +1,5 @@
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { range, expand, calendarEvents, group } from './agenda.mjs'
@@ -12,7 +14,7 @@ import {
   writeUserState,
 } from './user-state.mjs'
 
-import { source, loadFile } from './file.mjs'
+import { source, loadFile, span } from './file.mjs'
 const defaultOrcaBin =
   process.env.ORCA_CLI_COMMAND || '/Applications/Orca.app/Contents/Resources/bin/orca'
 
@@ -198,6 +200,7 @@ export function runOrca(args, { stdin, timeout = 12000, signal, bin = defaultOrc
     delete env.ORCA_SESSION_ID
     delete env.ORCA_BOT_ID
     delete env.ORCA_RUN_ID
+    delete env.ORCA_TERMINAL_HANDLE
     const child = spawn(bin, args, {
       shell: false,
       env,
@@ -250,6 +253,7 @@ export function runOrca(args, { stdin, timeout = 12000, signal, bin = defaultOrc
       }
     })
     if (stdin != null && child.stdin) {
+      child.stdin.on('error', () => {}) // A rejected CLI command can close its input early.
       child.stdin.write(stdin, 'utf8')
       child.stdin.end()
     }
@@ -261,14 +265,26 @@ export function runOrca(args, { stdin, timeout = 12000, signal, bin = defaultOrc
 export function copyToClipboard(text) {
   return new Promise((resolve) => {
     const child = spawn('/usr/bin/pbcopy', [], {
+      env: { ...process.env, LC_ALL: 'en_US.UTF-8' },
       shell: false,
       stdio: ['pipe', 'ignore', 'ignore'],
     })
     child.once('error', () => resolve(false))
     child.once('close', (code) => resolve(code === 0))
+    child.stdin.on('error', () => resolve(false))
     child.stdin.write(String(text ?? ''), 'utf8')
     child.stdin.end()
   })
+}
+
+function validKey(key) {
+  return (
+    typeof key === 'string' &&
+    !!key.trim() &&
+    !Object.hasOwn(Object.prototype, key) &&
+    !/^\s*-|[\x00-\x1f\x7f]/.test(key) &&
+    key !== 'prototype'
+  )
 }
 
 export function buildDispatchPrompt({ itemId, title, contextText, selectedChoice, note }) {
@@ -501,13 +517,22 @@ export function createService(run = runLark, load = readAgenda, options = {}) {
       contextText = '',
       selectedChoice = '',
       note = '',
-      targetType = 'bot',
-      targetName = '任务管家',
+      targetType,
+      targetName,
       chatId,
       itemHash,
     } = input || {}
-    if (['__proto__', 'constructor', 'prototype'].includes(itemId) || !itemId || !title)
-      throw Error('缺少 itemId 或 title')
+    if (
+      !validKey(itemId) ||
+      typeof title !== 'string' ||
+      !title.trim() ||
+      !['task', 'meeting'].includes(input?.itemKind) ||
+      !['bot', 'group'].includes(targetType) ||
+      !validKey(targetName) ||
+      (targetType === 'group' && !validKey(chatId)) ||
+      ![note, selectedChoice, contextText, itemHash ?? ''].every((v) => typeof v === 'string')
+    )
+      throw Error('请检查事项内容和接收目标')
 
     const current = await readState()
     const prev = current.items[itemId] || null
@@ -518,11 +543,11 @@ export function createService(run = runLark, load = readAgenda, options = {}) {
       let opened = false
       if (chatId && enableOrcaLive) {
         try {
-          await orcaRunner(
+          const result = await orcaRunner(
             ['bot', 'chats', 'open', chatId, '--bot', '总管家', '--focus', '--json'],
             { timeout: 6000, signal },
           )
-          opened = true
+          opened = result?.result?.focused !== false
         } catch {
           opened = false
         }
@@ -550,6 +575,7 @@ export function createService(run = runLark, load = readAgenda, options = {}) {
     const sendArgs = [
       'orchestration',
       'send',
+      '--full',
       '--to',
       `bot:${targetName}`,
       '--chat',
@@ -562,10 +588,49 @@ export function createService(run = runLark, load = readAgenda, options = {}) {
       '-',
       '--json',
     ]
-    const sendRes = await orcaRunner(sendArgs, { stdin: body, timeout: 15000, signal })
-    const messageId = sendRes?.result?.messageId || sendRes?.messageId || ''
-    const resolvedChatId =
-      sendRes?.result?.chatId || sendRes?.result?.sessionId || existingChatId || ''
+    // A plugin worker has no orchestration mailbox. Only use the terminal we create
+    // for this request, never the active pane or a handle supplied by the frame.
+    if (signal?.aborted) throw Error('派发已取消')
+    const created = await orcaRunner(
+      [
+        'terminal',
+        'create',
+        '--worktree',
+        'path:' + join(homedir(), 'orca/projects/Home'),
+        '--title',
+        '议程派发',
+        '--json',
+      ],
+      { timeout: 8000 },
+    )
+    const sender = created?.result?.terminal?.handle
+    if (!/^term_[a-z0-9_-]+$/i.test(sender || ''))
+      throw Error('无法创建派发终端，请检查 Home 工作区')
+    let sendRes
+    try {
+      if (signal?.aborted) throw Error('派发已取消')
+      sendRes = await orcaRunner([...sendArgs, '--from', sender], {
+        stdin: body,
+        timeout: 15000,
+        signal,
+      })
+    } finally {
+      await orcaRunner(['terminal', 'close', '--terminal', sender, '--json'], {
+        timeout: 5000,
+      }).catch(() => console.warn('请手动关闭议程派发终端'))
+    }
+    const receipt = sendRes?.result
+    const messageId = receipt?.message?.id || receipt?.messageId || sendRes?.messageId
+    const handle = receipt?.message?.to_handle
+    const resolvedChatId = (
+      receipt?.chatId ||
+      receipt?.sessionId ||
+      handle ||
+      existingChatId ||
+      ''
+    ).replace(/^orca_session_id:/, '')
+    if (!sendRes?.ok || !messageId || !resolvedChatId)
+      throw Error('未取得完整回执，请先查看助手会话，避免重复发送')
 
     // Resolve fresh task hash for automatic rewrite detection
     let snapshotHash = itemHash || ''
@@ -607,8 +672,15 @@ export function createService(run = runLark, load = readAgenda, options = {}) {
 
   fetchAgenda.setItemState = async function setItemState(input) {
     const { itemId, stage, selectedChoice, watchDdl, watchNote, restore } = input || {}
-    if (['__proto__', 'constructor', 'prototype'].includes(itemId) || !itemId)
-      throw Error('缺少 itemId')
+    if (!validKey(itemId)) throw Error('请刷新后重新选择事项')
+    const stages = ['open', 'observing', 'in_progress', 'done', 'dismissed']
+    if (
+      (stage !== undefined && !stages.includes(stage)) ||
+      (restore != null &&
+        (!isRecord(restore) || (restore.stage !== undefined && !stages.includes(restore.stage)))) ||
+      ![selectedChoice, watchDdl, watchNote].every((v) => v === undefined || typeof v === 'string')
+    )
+      throw Error('请检查事项状态和跟进时间')
     const current = await readState()
     const previous = current.items[itemId] ? { ...current.items[itemId] } : null
     if (restore !== undefined) {
@@ -631,9 +703,18 @@ export function createService(run = runLark, load = readAgenda, options = {}) {
 
   fetchAgenda.updateMeetingTime = async function updateMeetingTime(input) {
     const { editKey, date, start, end, minutes, timeStatus, cancelled } = input || {}
-    if (['__proto__', 'constructor', 'prototype'].includes(editKey) || !editKey)
-      throw Error('缺少 editKey')
+    if (!validKey(editKey)) throw Error('请刷新后重新选择会议')
     const current = await readState()
+    if (start !== undefined || end !== undefined || minutes !== undefined) {
+      const timing = span({ date, start, end })
+      if (minutes !== undefined && minutes !== timing.minutes) throw Error('请检查会议时长')
+    }
+    if (
+      (timeStatus !== undefined &&
+        !['fixed', 'window', 'draft', 'tentative', 'allDay'].includes(timeStatus)) ||
+      (cancelled !== undefined && typeof cancelled !== 'boolean')
+    )
+      throw Error('请检查会议状态')
     const previous = current.calendarEdits[editKey] ? { ...current.calendarEdits[editKey] } : null
     current.calendarEdits[editKey] = {
       ...(previous || {}),
@@ -651,8 +732,7 @@ export function createService(run = runLark, load = readAgenda, options = {}) {
 
   fetchAgenda.clearMeetingEdit = async function clearMeetingEdit(input) {
     const { editKey } = input || {}
-    if (['__proto__', 'constructor', 'prototype'].includes(editKey) || !editKey)
-      throw Error('缺少 editKey')
+    if (!validKey(editKey)) throw Error('请刷新后重新选择会议')
     const current = await readState()
     delete current.calendarEdits[editKey]
     const saved = await saveState(current)
@@ -661,11 +741,15 @@ export function createService(run = runLark, load = readAgenda, options = {}) {
 
   fetchAgenda.openChat = async function openChat(input, signal) {
     const { chatId, botName = '总管家' } = input || {}
-    if (!chatId) throw Error('缺少 chatId')
-    await orcaRunner(['bot', 'chats', 'open', chatId, '--bot', botName, '--focus', '--json'], {
-      timeout: 6000,
-      signal,
-    })
+    if (!validKey(chatId) || !validKey(botName)) throw Error('请选择有效的助手会话')
+    const result = await orcaRunner(
+      ['bot', 'chats', 'open', chatId, '--bot', botName, '--focus', '--json'],
+      {
+        timeout: 6000,
+        signal,
+      },
+    )
+    if (result?.result?.focused === false) throw Error('会话未聚焦，请重新打开')
     return { ok: true }
   }
 

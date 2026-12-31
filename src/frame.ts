@@ -1,3 +1,4 @@
+import { requestInput } from './agenda/transport.mjs'
 import { mountPlanner } from './agenda/ui.mjs'
 import { css, extras } from './style'
 import { archive, drawer, html, render, renderRail } from './render'
@@ -40,7 +41,7 @@ export function mount(rail: boolean) {
   async function request<T>(op: string, extra: Record<string, string | number | null> = {}) {
     return (await orca.plugin.request(
       'board.action',
-      { op, ...extra },
+      requestInput({ op, ...extra }),
       { timeoutMs: 28000 },
     )) as unknown as T
   }

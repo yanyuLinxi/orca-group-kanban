@@ -328,6 +328,8 @@ test('worker dispatch (bot + group), live progress tracking, state persistence a
         },
         runOrca: async (args) => {
           orcaCalls.push(args)
+          if (args[0] === 'terminal' && args[1] === 'create')
+            return { ok: true, result: { terminal: { handle: 'term_example' } } }
           if (args[0] === 'bot' && args[1] === 'list') {
             return {
               ok: true,

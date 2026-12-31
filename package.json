@@ -1,6 +1,6 @@
 {
   "name": "group-kanban",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": true,
   "devDependencies": {
     "typescript": "5.9.3",

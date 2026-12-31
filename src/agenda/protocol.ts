@@ -1,3 +1,5 @@
+import type { Plan, Row, Topic } from './plan'
+
 export type Rule = {
   id: string
   title: string
@@ -160,14 +162,44 @@ export type Agenda = {
 }
 
 type SnapshotPage = { snapshotId: number; pages: number; chunk: string }
-type Query = { input: { days: 7 | 14 }; output: Agenda | SnapshotPage }
+type Slot = { date: string; start: string; end: string }
+type Surface = 'rail' | 'wide'
+type PlanInput = { day: string } & (
+  | { op: 'layout'; key: Surface; field: 'folded' | 'calendarFolded'; value: boolean }
+  | { op: 'layout'; key: Surface; field: 'height'; value: number }
+  | { op: 'tab'; key: Surface; value: 'agenda' | 'chat' }
+  | { op: 'new'; fields: { title: string; due?: string } }
+  | { op: 'edit'; key: string; fields: Plan['edits'][string] }
+  | { op: 'complete' | 'undo' | 'add' | 'remove' | 'delete' | 'keep' | 'up' | 'down'; key: string }
+  | { op: 'move'; key: string; value: string; after: boolean }
+  | { op: 'link'; key: string; value: string }
+  | { op: 'keepOverdue'; key?: '' }
+  | { op: 'revert'; value: string }
+  | ({ op: 'create'; title: string } & Slot)
+  | ({ op: 'drop'; key: string } & Slot)
+)
+type PlanView = Agenda &
+  Pick<Plan, 'layouts' | 'tabs'> & {
+    linkedDates: Record<string, string>
+    rows: Row[]
+    tasksIndex: Row[]
+    inbox: string[]
+    options: Topic[]
+  }
 
 declare module 'orca' {
   interface PluginRequests {
     'agenda.page': { input: { id: number; index: number }; output: SnapshotPage }
-    'agenda.local': Query
-    'agenda.get': Query
-    'agenda.refresh': Query
+    'plan.view': { input: { anchor?: string }; output: PlanView | SnapshotPage }
+    'plan.edit': { input: PlanInput; output: { ok: true; undoId?: string } | SnapshotPage }
+    'agenda.remote': {
+      input: { anchor?: string; force: boolean }
+      output:
+        | SnapshotPage
+        | (Pick<Agenda, 'calendar' | 'document' | 'targets' | 'liveProgress'> & {
+            remoteEvents: Meeting[]
+          })
+    }
     'agenda.dispatch': {
       input: {
         itemId: string
@@ -176,21 +208,24 @@ declare module 'orca' {
         contextText: string
         selectedChoice?: string
         note?: string
-        targetType: 'bot' | 'group'
         targetName: string
-        chatId?: string
         itemHash?: string
-      }
+      } & ({ targetType: 'bot' } | { targetType: 'group'; chatId: string })
       output:
         | SnapshotPage
         | {
-            ok: boolean
-            mode: 'dispatched' | 'opened_group'
-            messageId?: string
-            chatId?: string
-            clipText?: string
-            clipboardCopied?: boolean
-            opened?: boolean
+            ok: true
+            mode: 'dispatched'
+            messageId: string
+            chatId: string
+            userState: UserState
+          }
+        | {
+            ok: true
+            mode: 'opened_group'
+            clipText: string
+            clipboardCopied: boolean
+            opened: boolean
             userState: UserState
           }
     }

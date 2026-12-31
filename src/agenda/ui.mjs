@@ -1,7 +1,7 @@
 import { parseProgress, origin } from './progress.mjs'
 import { layout } from './plan.ts'
 import { buildCalendarEvents, buildLifecycleBuckets } from './lifecycle.mjs'
-import { requestJson } from './transport.mjs'
+import { requestJson, actionError } from './transport.mjs'
 
 function requestPanel(name, input, options) {
   return requestJson((...args) => window.orca.plugin.request(...args), name, input, options)
@@ -71,7 +71,7 @@ export function mountPlanner(rail, toast) {
       button.textContent = '撤销上次操作'
       button.onclick = () => {
         banner.replaceChildren()
-        void undo()
+        void undo().catch((err) => toast('撤销失败：' + actionError(err)))
       }
       banner.append(button)
       setTimeout(() => button.remove(), 8000)
@@ -115,42 +115,49 @@ export function mountPlanner(rail, toast) {
 
   async function dispatchUnified(itemId, itemKind, title, contextText, itemHash) {
     const target = getTargetFor(itemId)
-    const selectedChoice = state.draftChoices[itemId] || ''
-    const note = (state.draftNotes[itemId] || '').trim()
-    if (!selectedChoice && !note && itemKind === 'task') {
-      // Allow sending directly with just context ("拿背景去执行")
+    if (state.selectedTargets[itemId] && state.selectedTargets[itemId] !== target.id) {
+      delete state.selectedTargets[itemId]
+      return showToast('原接收目标已不可用，请重新选择')
     }
+    if (state.dispatchingId) return showToast('请等待本次派发完成')
+    const selectedChoice =
+      state.draftChoices[itemId] ?? state.agenda.userState.items[itemId]?.selectedChoice ?? ''
+    const note = (state.draftNotes[itemId] || '').trim()
     state.dispatchingId = itemId
     renderFlowSection()
     try {
-      const res = await requestPanel('agenda.dispatch', {
-        itemId,
-        itemKind,
-        title,
-        contextText,
-        selectedChoice: selectedChoice || undefined,
-        note: note || undefined,
-        targetType: target.type,
-        targetName: target.name,
-        chatId: target.chatId,
-        itemHash,
-      })
+      const res = await requestPanel(
+        'agenda.dispatch',
+        {
+          itemId,
+          itemKind,
+          title,
+          contextText,
+          ...(selectedChoice ? { selectedChoice } : {}),
+          ...(note ? { note } : {}),
+          targetType: target.type,
+          targetName: target.name,
+          ...(target.type === 'group' ? { chatId: target.chatId } : {}),
+          itemHash,
+        },
+        { timeoutMs: 45000 },
+      )
       state.agenda.userState = res.userState
-      await fetchData(false)
-      state.draftNotes[itemId] = ''
-      state.expandedId = null
       if (res.mode === 'opened_group') {
         if (!res.clipboardCopied && res.clipText && navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(res.clipText).catch(() => {})
+          await navigator.clipboard.writeText(res.clipText)
+          res.clipboardCopied = true
         }
         if (!res.opened || !res.clipboardCopied) throw Error('请检查剪贴板和目标会话')
         showToast(`已复制带上下文的话术并为您切到「${target.name}」群，按 ⌘V 回车即发`)
       } else {
         showToast(`已直接发给「${target.name}」，面板将自动跟进进度`)
-        await fetchData(false)
       }
+      state.draftNotes[itemId] = ''
+      state.expandedId = null
+      await fetchData(false)
     } catch (err) {
-      showToast(`发送失败：${err?.message || err}`)
+      showToast('派发提示：' + actionError(err))
     } finally {
       state.dispatchingId = null
       renderFlowSection()
@@ -171,7 +178,7 @@ export function mountPlanner(rail, toast) {
       })
       renderAll()
     } catch (err) {
-      showToast(`状态更新失败：${err?.message || err}`)
+      showToast(`状态更新失败：${actionError(err)}`)
     }
   }
 
@@ -336,7 +343,7 @@ export function mountPlanner(rail, toast) {
           (c) => `
         <button
           class="choice-chip ${selectedChoice === c.label ? 'selected' : ''} ${c.recommended ? 'recommended' : ''}"
-          data-pick-choice="${esc(item.id)}|${esc(c.label)}"
+          data-pick-choice="${esc(item.id)}" data-label="${esc(c.label)}"
           data-choice-time="${esc(c.meetingTime || '')}"
           data-choice-cancel="${c.meetingCancelled ? '1' : ''}"
           data-linked-meeting="${esc(item.linkedMeetingId || '')}"
@@ -576,6 +583,14 @@ export function mountPlanner(rail, toast) {
     bindDynamicHandlers(wrap, {})
   }
 
+  function guarded(action) {
+    return () =>
+      action().catch(async (err) => {
+        showToast('未能完成操作：' + actionError(err))
+        await fetchData()
+      })
+  }
+
   function bindDynamicHandlers(container, contextMap) {
     container.querySelectorAll('[data-scope]').forEach((b) => {
       b.onclick = () => {
@@ -597,8 +612,9 @@ export function mountPlanner(rail, toast) {
     })
 
     container.querySelectorAll('[data-pick-choice]').forEach((btn) => {
-      btn.onclick = async () => {
-        const [id, label] = btn.getAttribute('data-pick-choice').split('|')
+      btn.onclick = guarded(async () => {
+        const id = btn.dataset.pickChoice,
+          label = btn.dataset.label
         const meetingTime = btn.getAttribute('data-choice-time')
         const isCancel = btn.getAttribute('data-choice-cancel') === '1'
         const linkedMeeting = btn.getAttribute('data-linked-meeting')
@@ -622,13 +638,14 @@ export function mountPlanner(rail, toast) {
           }
           if (meetingTime) {
             const [h, m] = meetingTime.split(':').map(Number)
-            const endHHMM = `${String(Math.min(23, h + 1)).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+            const endHHMM =
+              h === 23 ? '24:00' : `${String(h + 1).padStart(2, '0')}:${String(m).padStart(2, '0')}`
             await requestPanel('agenda.updateMeetingTime', {
               editKey,
               date: itemDate,
               start: meetingTime,
               end: endHHMM,
-              minutes: 60,
+              minutes: h === 23 ? 60 - m : 60,
               timeStatus: 'fixed',
               cancelled: false,
             })
@@ -639,13 +656,11 @@ export function mountPlanner(rail, toast) {
           }
         }
 
-        await requestPanel('agenda.setItemState', { itemId: id, selectedChoice: label }).catch(
-          () => {},
-        )
+        await requestPanel('agenda.setItemState', { itemId: id, selectedChoice: label })
         renderFlowSection()
         const inp = document.querySelector(`[data-note-input="${CSS.escape(id)}"]`)
         if (inp) inp.focus()
-      }
+      })
     })
 
     container.querySelectorAll('[data-note-input]').forEach((inp) => {
@@ -731,7 +746,7 @@ export function mountPlanner(rail, toast) {
         try {
           await requestPanel('agenda.openChat', { chatId, botName })
         } catch (err) {
-          showToast(`无法打开对话：${err?.message || err}`)
+          showToast(`无法打开对话：${actionError(err)}`)
         }
       }
     })
@@ -748,16 +763,16 @@ export function mountPlanner(rail, toast) {
     })
 
     container.querySelectorAll('[data-reset-cal]').forEach((btn) => {
-      btn.onclick = async () => {
+      btn.onclick = guarded(async () => {
         const editKey = btn.getAttribute('data-reset-cal')
         await requestPanel('agenda.clearMeetingEdit', { editKey })
         showToast('已恢复该会议原始时间')
         await fetchData(false)
-      }
+      })
     })
 
     container.querySelectorAll('[data-quick-time]').forEach((btn) => {
-      btn.onclick = async () => {
+      btn.onclick = guarded(async () => {
         const parts = btn.getAttribute('data-quick-time').split('|')
         const [editKey, date, start, end, minutesStr] = parts
         if (start === 'cancel') {
@@ -777,7 +792,7 @@ export function mountPlanner(rail, toast) {
           showToast(`已定在 ${start}–${end}，已落入时间刻度`)
         }
         await fetchData(false)
-      }
+      })
     })
 
     container.querySelectorAll('[data-toggle-policy]').forEach((btn) => {
@@ -1091,7 +1106,7 @@ export function mountPlanner(rail, toast) {
       else if (text) toast(text)
       return true
     } catch (err) {
-      toast('未保存 · ' + (err?.message || '请刷新后重试'))
+      toast('未保存 · ' + actionError(err))
       await fetchData()
       return false
     }
@@ -1397,7 +1412,7 @@ export function mountPlanner(rail, toast) {
     try {
       when = times(info.start, info.end)
     } catch (e) {
-      toast(e.message)
+      toast(actionError(e))
       calendar.unselect()
       return
     }
@@ -1428,9 +1443,9 @@ export function mountPlanner(rail, toast) {
       await requestPanel('agenda.updateMeetingTime', { editKey: e.id, ...change, cancelled: false })
       await fetchData()
       toast('已更新本地时间')
-    } catch {
+    } catch (err) {
       info.revert()
-      toast('调整失败，请在同一天内排期')
+      toast('调整失败：' + actionError(err))
     }
   }
   function renderCalendar() {
@@ -1560,7 +1575,11 @@ export function mountPlanner(rail, toast) {
     const token = ++remoteSeq
     lastSync = Date.now()
     try {
-      const data = await requestPanel('agenda.remote', { anchor, force }, { timeoutMs: 28000 })
+      const data = await requestPanel(
+        'agenda.remote',
+        { anchor: anchor || beijingClock().date, force },
+        { timeoutMs: 28000 },
+      )
       if (token !== remoteSeq) return
       remote = data
       await fetchData()

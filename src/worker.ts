@@ -69,8 +69,11 @@ export async function openBoard(api: OrcaWorkerApi, ensure = ensurePlaceholder) 
 }
 function copyTitle(text: string) {
   return new Promise<void>((resolve, reject) => {
-    const proc = execFile('/usr/bin/pbcopy', [], { timeout: 2000 }, (err) =>
-      err ? reject(new Error('无法复制标题')) : resolve(),
+    const proc = execFile(
+      '/usr/bin/pbcopy',
+      [],
+      { timeout: 2000, env: { ...process.env, LC_ALL: 'en_US.UTF-8' } },
+      (err) => (err ? reject(new Error('无法复制标题')) : resolve()),
     )
     proc.stdin?.on('error', reject)
     proc.stdin?.end(text)
