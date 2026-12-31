@@ -1,0 +1,102 @@
+{
+  "manifestVersion": 2,
+  "id": "group-kanban",
+  "name": "群聊会话看板",
+  "version": "1.1.0",
+  "description": "全机群聊指挥台与宽屏看板。仅手动同步标签，自动标题经已配置的 OpenCode 远程模型处理脱敏摘录。",
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "board.open",
+        "title": "打开群聊会话看板宽屏全景",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "board.open",
+        "key": "Mod+Shift+B",
+        "when": "global"
+      },
+      {
+        "command": "board.open",
+        "key": "Mod+Alt+B",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "board",
+        "command": "board.open",
+        "text": "▦ 看板",
+        "alignment": "left",
+        "tooltip": "打开群聊会话看板"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "kanban",
+        "title": "群聊会话看板",
+        "filenames": [
+          ".kanban.orca"
+        ],
+        "entry": "src/editor.ts",
+        "priority": "default",
+        "frame": "isolated"
+      }
+    ],
+    "settings": [
+      {
+        "key": "archiveDays",
+        "title": "确认后无有效活动的归档天数",
+        "type": "integer",
+        "minimum": 0,
+        "default": 0,
+        "description": "0 借用 Orca 不活跃清理天数，仅在看板内软归档。开放事项不自动归档。"
+      },
+      {
+        "key": "refreshSeconds",
+        "title": "前台刷新间隔（秒）",
+        "type": "integer",
+        "minimum": 15,
+        "maximum": 20,
+        "default": 18
+      }
+    ],
+    "panels": [
+      {
+        "id": "rail",
+        "title": "群聊指挥台",
+        "icon": "layers",
+        "entry": "src/panel.ts",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      }
+    ]
+  }
+}
