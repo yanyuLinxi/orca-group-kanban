@@ -49,7 +49,9 @@ export async function schedule(input, file = source, beforeCommit = async () => 
       : null
     if (key?.startsWith('t:') && (!task || task.cancelled === true || task.completed === true))
       throw Error('待办已变化，请刷新')
-    const title = String(task?.title || task?.action || input.title || '').trim()
+    const title = String(
+      input.titleOverride || task?.title || task?.action || input.title || '',
+    ).trim()
     if (!title || title.length > 500) throw Error('请填写有效标题')
     const prev = data.oneOffMeetings.find((m) => m.id === id)
     if (prev && prev.source !== '待办排期') throw Error('时间块标识冲突')

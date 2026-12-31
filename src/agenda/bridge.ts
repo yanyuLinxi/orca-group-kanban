@@ -1,10 +1,11 @@
 import type { OrcaWorkerApi } from 'orca/worker'
+import { randomUUID } from 'node:crypto'
 import { join, dirname } from 'node:path'
 import { createService, readAgenda } from './service.mjs'
 import { readUserState } from './user-state.mjs'
 import { source, schedule } from './file.mjs'
 import { registerJsonHandlers } from './transport.mjs'
-import { initial, projectPlan, editPlan, type Plan } from './plan'
+import { initial, projectPlan, editPlan, layout, type Plan } from './plan'
 import type { View } from '../model'
 
 const STORE = 'kanban.v1.agenda'
@@ -18,6 +19,15 @@ export function connectAgenda(
   let queue = Promise.resolve(),
     disposed = false
   let working: State
+  // One short-lived undo per worker. Reject a stale panel instead of rolling back
+  // edits from another window. Calendar changes and navigation are independent.
+  const checkpoint = () => {
+    const { tabs, layouts, ...plan } = working.plan
+    return { plan, items: working.user.items }
+  }
+  let undo:
+    | { id: string; before: ReturnType<typeof checkpoint>; after: string; expires: number }
+    | undefined
   let previous = ''
   const service = createService(undefined, load, {
     readState: async () => structuredClone(working.user),
@@ -84,7 +94,15 @@ export function connectAgenda(
       await save(false)
       return {
         ...data,
+        allTasks: model.tasks,
+        tasks: model.tasks.filter((t) => t.date === data.today),
+        days: data.days.map((d: { date: string }) => ({
+          ...d,
+          tasks: model.tasks.filter((t) => t.date === d.date),
+        })),
         rows: model.rows,
+        inbox: model.inbox,
+        layouts: working.plan.layouts,
         tasksIndex: Array.from(model.all.values()).filter((x) => x.key.startsWith('t:')),
         tabs: working.plan.tabs,
         options: model.options,
@@ -94,7 +112,15 @@ export function connectAgenda(
   handle('plan.edit', (a, signal) =>
     serial(async () => {
       if (signal.aborted) throw Error()
+      let undoId
       if (
+        a.op === 'layout' &&
+        ['rail', 'wide'].includes(a.key) &&
+        ['height', 'folded', 'calendarFolded'].includes(a.field)
+      ) {
+        const layouts = (working.plan.layouts ??= {})
+        layouts[a.key] = layout({ ...layouts[a.key], [a.field]: a.value })
+      } else if (
         a.op === 'tab' &&
         ['rail', 'wide'].includes(a.key) &&
         ['chat', 'agenda'].includes(a.value)
@@ -112,18 +138,45 @@ export function connectAgenda(
               start: a.start,
               end: a.end,
               title: row?.title || a.title,
-              taskKey: row?.key,
+              taskKey:
+                row && working.plan.manual.some((t) => 't:' + t.id === row.key)
+                  ? row.key.slice(2)
+                  : row?.key,
+              titleOverride: row && working.plan.edits[row.key]?.title,
             },
             file,
           )
           for (const key of Object.keys(working.user.calendarEdits))
             if (key.endsWith('/' + meeting.id)) delete working.user.calendarEdits[key]
           api.panels.post('plan.changed', {})
-        } else editPlan(working.plan, model, a, working.user.items)
+        } else if (a.op === 'revert') {
+          if (
+            !undo ||
+            undo.id !== a.value ||
+            Date.now() > undo.expires ||
+            undo.after !== JSON.stringify(checkpoint())
+          )
+            throw Error('操作已过期或有其他修改，请刷新')
+          Object.assign(working.plan, undo.before.plan)
+          working.user.items = undo.before.items
+          undo = undefined
+        } else {
+          const before = structuredClone(checkpoint())
+          if (a.op === 'new') a = { ...a, key: 't:manual-' + randomUUID() }
+          editPlan(working.plan, model, a, working.user.items)
+          projectPlan(working.plan, data.today, data.allTasks, board().cards, working.user.items)
+          undoId = randomUUID()
+          undo = {
+            id: undoId,
+            before,
+            after: JSON.stringify(checkpoint()),
+            expires: Date.now() + 30000,
+          }
+        }
       }
       await save(a.op !== 'tab')
       if (a.op === 'tab') api.panels.post('plan.tab', { key: a.key, value: a.value })
-      return { ok: true }
+      return { ok: true, undoId }
     }),
   )
   // Slow CLI reads never hold the mutation queue. Only source data is returned.

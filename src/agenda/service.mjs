@@ -696,6 +696,16 @@ export function createService(run = runLark, load = readAgenda, options = {}) {
       return {
         today,
         days: editedDays,
+        linkedDates: Object.fromEntries(
+          data.oneOffMeetings
+            .filter(
+              (m) =>
+                !m.cancelled &&
+                !m.completed &&
+                allActiveTasks.some((t) => t.linkedMeetingId === m.id),
+            )
+            .map((m) => [m.id, m.date]),
+        ),
         tasks: allActiveTasks.filter((task) => task.date === today),
         allTasks: allActiveTasks,
         tasksAsOf: data.tasksAsOf ?? '',

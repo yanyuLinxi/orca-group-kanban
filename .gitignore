@@ -18,6 +18,7 @@
 !/src/agenda/lifecycle.test.mjs
 !/src/agenda/plan.test.ts
 !/src/agenda/plan.ts
+!/src/agenda/progress.mjs
 !/src/agenda/protocol.ts
 !/src/agenda/service.mjs
 !/src/agenda/status.ts

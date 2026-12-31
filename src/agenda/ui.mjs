@@ -1,3 +1,5 @@
+import { parseProgress, origin } from './progress.mjs'
+import { layout } from './plan.ts'
 import { buildCalendarEvents, buildLifecycleBuckets } from './lifecycle.mjs'
 import { requestJson } from './transport.mjs'
 
@@ -186,7 +188,7 @@ export function mountPlanner(rail, toast) {
 
     return `
     <div class="enter-box" data-enter-wrap="${esc(itemId)}">
-      ${options.detail ? `<div class="detail-text">${esc(options.detail)}</div>` : ''}
+      ${options.detail ? progress(options.detail, itemId) : ''}
       <input
         class="enter-input"
         type="text"
@@ -402,10 +404,11 @@ export function mountPlanner(rail, toast) {
         <div class="quick-links">${actionsHtml}</div>
       </div>
       <div class="actions">${grip(key, item.title)}${planned ? '<small>已在今日清单</small>' : act('add', key, '＋ 加入今日')}${act('link', key, '关联群聊')}</div>
+      ${progress(item.detail, key)}
       ${choicesHtml}
       ${progressHtml}
       ${watchPickerHtml}
-      ${isExpanded ? renderUnifiedEnterBox(item.id, 'task', item.action, contextText, item.itemHash, { detail: item.detail }) : ''}
+      ${isExpanded ? renderUnifiedEnterBox(item.id, 'task', item.action, contextText, item.itemHash) : ''}
     </div>
   `
   }
@@ -533,7 +536,7 @@ export function mountPlanner(rail, toast) {
           .join('') +
         '</details>'
     const open = document.getElementById('quiet')?.open
-    flowEl.innerHTML = html
+    refreshMarkup(flowEl, html)
     if (open && document.getElementById('quiet')) document.getElementById('quiet').open = true
     bindDynamicHandlers(flowEl, contextMap)
   }
@@ -812,13 +815,17 @@ export function mountPlanner(rail, toast) {
   document.body.insertAdjacentHTML(
     'afterbegin',
     `
-<section id="today"><div id="today-head"><b>今日交付清单</b><button id="ratio" title="查看已完成并撤销"></button><span class="space"></span><button id="evening" hidden></button><button id="expand">展开</button></div><div id="deliveries">正在读取…</div></section>
+<section id="today"><div id="today-head">
+<button id="expand" aria-controls="deliveries">▾ 今日交付清单</button><button id="ratio" title="查看已完成并撤销"></button>
+<button id="inbox" aria-controls="incoming">Inbox</button><span class="space"></span><button id="evening" hidden></button><button id="new">+ 新建</button></div>
+<div id="today-body"><form hidden id="new-delivery"><input required maxlength="500" name="title" aria-label="新建标题" placeholder="待办标题"><input maxlength="500" name="due" aria-label="新建截止说明" placeholder="截止说明（可选）"><button class="primary">创建</button></form>
+<div id="incoming" hidden></div><div id="deliveries">正在读取…</div></div></section>
 <div id="switch"><button data-tab="chat" class="active">${rail ? '群聊' : '群聊看板'}</button><button data-tab="agenda">${rail ? '日程' : '日程排期'}</button>
 <span class="space"></span><small id="zone"></small>${rail ? '<button data-op="open">⤢ 宽屏</button>' : ''}</div>
 <section id="schedule">
-<div id="datebar"><button id="prev" aria-label="上一个时段">‹</button><button id="date-title" title="回到今天">今天</button><button id="next" aria-label="下一个时段">›</button><span class="space"></span><button id="day">日</button><button id="week">周</button><button id="rule">制度</button><button id="sync" aria-label="刷新议程">⟳</button></div>
+<div id="datebar"><button id="cal-fold" aria-controls="grid-wrap">▾ 日历</button><button id="prev" aria-label="上一个时段">‹</button><button id="date-title" title="回到今天">今天</button><button id="next" aria-label="下一个时段">›</button><span class="space"></span><button id="day">日</button><button id="week">周</button><button id="rule">制度</button><button id="sync" aria-label="刷新议程">⟳</button></div>
 <div id="grid-wrap"><div id="grid"></div></div><div id="week-axis" aria-hidden="true"></div>
-<div id="cal-inspector-wrap"></div></section>
+<div id="splitter" role="separator" aria-label="拖动调整日历高度" aria-orientation="horizontal" aria-valuemin="220" aria-valuemax="680" tabindex="0"></div><div id="cal-inspector-wrap"></div></section>
 <section id="flow"><div id="warning"></div><div id="policy-root"></div><div id="flow-root"></div></section>
 <div id="undo"></div>`,
   )
@@ -828,72 +835,226 @@ export function mountPlanner(rail, toast) {
     `<input type="checkbox" data-plan="${done ? 'undo' : 'complete'}" data-id="${esc(key)}" aria-label="${done ? '撤销完成' : '打勾完成'} · ${esc(title)}" ${done ? 'checked' : ''}>`
   const grip = (key, title) =>
     `<span class="grip" data-drag="${esc(key)}" data-name="${esc(title)}" title="拖到日历排期">⠿ 排期</span>`
-  function fitRows() {
-    const list = byId('deliveries'),
-      panel = byId('today')
-    list.style.maxHeight = ''
-    if (!panel.clientHeight || panel.classList.contains('large')) return
-    const limit = list.clientHeight
-    if (list.scrollHeight <= limit) return
-    let height = 0
-    for (const child of list.children) {
-      const next = height + child.getBoundingClientRect().height
-      if (next > limit) break
-      height = next
-    }
-    if (height > 0) list.style.maxHeight = Math.ceil(height) + 'px'
+  let inboxOpen = false,
+    inboxLimit = 6,
+    expanded = ''
+  let prefs = layout()
+  const drafts = new Map()
+  const taskFor = (key) => state.agenda.allTasks.find((t) => 't:' + t.id === key)
+  function refreshMarkup(el, markup) {
+    const opened = new Set(
+      Array.from(el.querySelectorAll('details[open][data-record]'), (d) => d.dataset.record),
+    )
+    el.innerHTML = markup
+    el.querySelectorAll('details[data-record]').forEach((d) => {
+      d.open = opened.has(d.dataset.record)
+    })
+  }
+  function progress(raw, key) {
+    if (!raw) return ''
+    const { background, latest, history, total } = parseProgress(raw)
+    const badge = (entry) =>
+      `<time>${esc(entry.time)}${entry.kind ? ' · ' + esc(entry.kind) : ''}</time>`
+    return `<div class="progress-notes">
+      ${background ? `<div class="goal"><b>背景 / 目标</b> ${esc(background)}</div>` : ''}
+      ${latest ? `<div class="latest"><b>${latest.idle ? '最近状态' : '最新进展'}</b> ${badge(latest)}<div>${esc(latest.text)}</div></div>` : ''}
+      <div class="records">
+      ${
+        total
+          ? `<details data-record="h-${esc(key)}"><summary>展开历史记录 (${total} 条)</summary>
+        <ol>${history.map((e) => `<li>${e.count > 1 ? `<time>${esc(e.time)}–${esc(e.end)}</time> 连续 ${e.count} 次${esc(e.kind || '记录')}无新进展（已折叠）` : badge(e) + ' ' + esc(e.text)}</li>`).join('')}</ol></details>`
+          : ''
+      }
+      <details data-record="r-${esc(key)}"><summary>查看原文</summary><div class="original">${esc(raw)}</div></details></div>
+    </div>`
+  }
+  function renderInbox() {
+    const a = state.agenda
+    const ids = new Set(a.inbox)
+    const rows = a.tasksIndex.filter((r) => ids.has(r.key))
+    const count = rows.filter((r) => r.overdue).length
+    byId('inbox').textContent = 'Inbox ' + rows.length
+    byId('inbox').setAttribute('aria-expanded', String(inboxOpen))
+    byId('incoming').hidden = !inboxOpen
+    if (!inboxOpen) return
+    refreshMarkup(
+      byId('incoming'),
+      `<div class="actions"><b>待确认 · ${rows.length}</b><span class="space"></span>
+      ${count ? act('keepOverdue', '', '逾期全部仅留待办 (' + count + ')') : ''}<button id="close-inbox">收起</button></div>
+      ${
+        rows
+          .slice(0, inboxLimit)
+          .map((r) => {
+            const task = taskFor(r.key),
+              [tag, source] = origin(task)
+            return `<div class="incoming-task"><span class="origin" title="${esc(source)}">${tag}</span> <b>${esc(r.title)}</b>
+          <div class="due">${r.overdue ? '已逾期 · ' : ''}${esc(r.due || '未设截止')}</div>
+          ${progress(task?.detail, r.key)}
+          <div class="actions">${act('add', r.key, '加入今日')}${act('keep', r.key, '仅留待办')}${act('delete', r.key, '删掉')}</div></div>`
+          })
+          .join('') || '<div class="empty-note">已全部处理</div>'
+      }
+      ${rows.length > inboxLimit ? '<button id="more-inbox">再看 10 条 ↓</button>' : ''}`,
+    )
+    byId('close-inbox').onclick = () => byId('inbox').click()
+    if (byId('more-inbox'))
+      byId('more-inbox').onclick = () => {
+        inboxLimit += 10
+        renderInbox()
+      }
+  }
+  function details(row) {
+    const task = taskFor(row.key),
+      [, source] = origin(task)
+    const note = task?.detail ?? row.notes ?? ''
+    const values = { title: row.title, due: row.due, notes: note, ...drafts.get(row.key) }
+    return `<div class="inline-details">
+      <div class="attribution">来源：${esc(source)}
+        ${task?.linkedMeetingId ? act('meeting', task.linkedMeetingId, '关联会议 ↗') : ''}
+        ${row.topic ? `<button data-op="jump" data-key="${esc(row.topic.threadKey)}">${esc(row.topic.title)} ↗</button>` : ''}
+      </div>
+      ${progress(note, row.key)}
+      <form class="edit-delivery" data-key="${esc(row.key)}">
+        <label>标题<input name="title" required maxlength="500" value="${esc(values.title)}"></label>
+        <label>截止说明<input name="due" maxlength="500" placeholder="可选" value="${esc(values.due)}"></label>
+        <label>备注<textarea name="notes" rows="2" maxlength="32000">${esc(values.notes)}</textarea></label>
+        <div class="actions"><button class="primary">保存修改</button><button type="button" data-discard>取消</button></div>
+      </form>
+      <div class="actions">${grip(row.key, row.title)}${act('remove', row.key, '移出今日')}
+      ${task ? act('link', row.key, row.topic ? '更换群聊' : '关联群聊') + (row.topic ? act('detach', row.key, '解绑群聊') : '') : ''}
+      ${act('delete', row.key, '删掉')}</div>
+    </div>`
+  }
+  function applyLayout() {
+    const { folded, calendarFolded, height } = prefs
+    byId('deliveries').hidden = folded
+    byId('today').classList.toggle('collapsed', folded)
+    byId('expand').textContent = (folded ? '▸ ' : '▾ ') + '今日交付清单'
+    byId('expand').setAttribute('aria-expanded', String(!folded))
+    byId('schedule').classList.toggle('collapsed', calendarFolded)
+    byId('cal-fold').textContent = calendarFolded ? '▸ 日历' : '▾ 日历'
+    byId('cal-fold').setAttribute('aria-expanded', String(!calendarFolded))
+    byId('splitter').setAttribute('aria-valuenow', height)
+    if (rail) byId('grid-wrap').style.height = height + 'px'
+  }
+  function setLayout(field, value) {
+    prefs = layout({ ...prefs, [field]: value })
+    applyLayout()
+    void mutate({ op: 'layout', key: surface, field, value: prefs[field] })
   }
   byId('ratio').onclick = () => {
+    if (prefs.folded) setLayout('folded', false)
     if (evening) {
       evening = false
       renderRows()
     }
     const finished = byId('finished')
-    if (!finished) {
-      toast('还没有已完成项')
-      return
-    }
+    if (!finished) return toast('还没有已完成项')
     finished.open = true
     finished.scrollIntoView({ block: 'start' })
   }
-  window.addEventListener('resize', fitRows)
   function renderRows() {
+    applyLayout()
+    renderInbox()
     const all = state.agenda.rows,
       tonight = all.filter((r) => /今晚|今夜|今天晚上/.test(r.due + ' ' + r.title))
     if (!tonight.length) evening = false
     byId('evening').hidden = !tonight.length
     byId('evening').textContent = evening ? '看全部' : '今晚 ' + tonight.length
+    byId('ratio').textContent = all.filter((r) => r.done).length + ' / ' + all.length
     const rows = evening ? tonight : all,
       completed = rows.filter((r) => r.done),
       active = rows.filter((r) => !r.done)
-    byId('ratio').textContent = '已完成 ' + all.filter((r) => r.done).length + ' / ' + all.length
     const list = byId('deliveries'),
-      scroll = list.scrollTop,
       open = byId('finished')?.open
-    const row = (r, i) => `<div class="delivery ${r.done ? 'delivered' : ''}">
- ${tick(r.key, r.title, r.done)}
- <div class="deliver-title">${r.done ? esc(r.title) : `<span data-drag="${esc(r.key)}" data-name="${esc(r.title)}" title="拖到日历排期">${esc(r.title)}</span>`}
- <div class="subline">${r.due ? `<small>${esc(r.due)}</small>` : ''}
- ${r.topic ? `<button data-op="jump" data-key="${esc(r.topic.threadKey)}" title="${esc(r.topic.title)}">进群 ↗</button>` : ''}</div></div>
- <div class="arrows">${r.done || evening ? '' : act('up', r.key, '↑', !i) + act('down', r.key, '↓', i === active.length - 1)}
- ${r.key.startsWith('t:') ? act('link', r.key, '⋯') : act('remove', r.key, '×')}</div></div>`
-    const markup =
+    if (document.activeElement?.closest('.edit-delivery')) return
+    const row = (r, i) => `<div class="delivery-wrap">
+      <div class="delivery ${r.done ? 'delivered' : ''}" data-row="${esc(r.key)}">
+      ${r.done ? '' : `<span class="sort-grip" data-sort="${esc(r.key)}" title="拖动排序">⋮⋮</span>`}
+      ${tick(r.key, r.title, r.done)}
+      <div class="deliver-title"><button ${r.done ? '' : `data-drag="${esc(r.key)}" data-name="${esc(r.title)}"`} data-plan="details" data-id="${esc(r.key)}" aria-expanded="${expanded === r.key}">${esc(r.title)}</button>
+      <div class="subline">${r.due ? `<small>${esc(r.due)}</small>` : ''}
+        ${r.topic ? `<button data-op="jump" data-key="${esc(r.topic.threadKey)}">进群 ↗</button>` : ''}</div></div>
+      <div class="arrows">${r.done || evening ? '' : act('up', r.key, '↑', !i) + act('down', r.key, '↓', i === active.length - 1)}
+      ${act('details', r.key, expanded === r.key ? '⌃' : '⋯')}</div></div>
+      ${r.key === expanded ? details(r) : ''}</div>`
+    refreshMarkup(
+      list,
       active.map(row).join('') +
-      (active.length ? '' : '<div class="empty-note">今天暂无待交付事项</div>') +
-      (completed.length
-        ? `<details id="finished" ${open ? 'open' : ''}><summary>已完成 · ${completed.length} 项</summary>${completed.map(row).join('')}</details>`
-        : '')
-    list.innerHTML = markup
-    fitRows()
-    list.scrollTop = scroll
-    list
-      .querySelectorAll('button[data-plan]')
-      .forEach(
-        (b) =>
-          (b.title = { link: '关联或解除群聊', up: '上移', down: '下移', remove: '移出今日清单' }[
-            b.dataset.plan
-          ]),
+        (active.length ? '' : '<div class="empty-note">今天暂无待交付事项</div>') +
+        (completed.length
+          ? `<details id="finished" ${open ? 'open' : ''}><summary>已完成 · ${completed.length} 项</summary>${completed.map(row).join('')}</details>`
+          : ''),
+    )
+    list.querySelectorAll('.arrows button').forEach((b) => {
+      b.title = { up: '上移', down: '下移', details: '核对来源与编辑' }[b.dataset.plan]
+      b.setAttribute('aria-label', b.title)
+    })
+  }
+  byId('deliveries').oninput = (e) => {
+    const form = e.target.closest('.edit-delivery')
+    if (!form) return
+    const key = form.dataset.key
+    drafts.set(key, { ...drafts.get(key), [e.target.name]: e.target.value })
+  }
+  byId('deliveries').onsubmit = async (e) => {
+    e.preventDefault()
+    const key = e.target.dataset.key
+    const fields = drafts.get(key)
+    if (!fields) return
+    if (await mutate({ op: 'edit', key, fields }, '修改已保存')) {
+      drafts.delete(key)
+      document.activeElement?.blur()
+      renderRows()
+    }
+  }
+  byId('deliveries').onclick = (e) => {
+    if (e.target.closest('[data-discard]')) {
+      drafts.delete(expanded)
+      expanded = ''
+      document.activeElement?.blur()
+      renderRows()
+      return
+    }
+    if (e.target.closest('button,input,[data-sort]')) return
+    e.target.closest('.delivery')?.querySelector('[data-plan=details]')?.click()
+  }
+  byId('inbox').onclick = () => {
+    inboxOpen = !inboxOpen
+    inboxLimit = 6
+    renderInbox()
+    byId('today-body').scrollTop = 0
+  }
+  const quick = byId('new-delivery')
+  byId('new').onclick = () => {
+    quick.hidden = !quick.hidden
+    if (!quick.hidden) {
+      inboxOpen = false
+      renderInbox()
+      byId('today-body').scrollTop = 0
+      quick.elements.namedItem('title').focus()
+    }
+  }
+  quick.onkeydown = (e) => {
+    if (e.key === 'Escape') quick.hidden = true
+  }
+  quick.onsubmit = async (e) => {
+    e.preventDefault()
+    if (quick.querySelector('button').disabled) return
+    quick.querySelector('button').disabled = true
+    if (prefs.folded) setLayout('folded', false)
+    evening = false
+    if (
+      await mutate(
+        { op: 'new', fields: Object.fromEntries(new FormData(quick)) },
+        '已新建并加入今日',
       )
+    ) {
+      quick.reset()
+      quick.hidden = true
+      byId('today-body').scrollTop = 0
+    }
+    quick.querySelector('button').disabled = false
   }
   function openLinks(key) {
     const a = state.agenda,
@@ -919,13 +1080,15 @@ export function mountPlanner(rail, toast) {
   }
   async function mutate(action, text) {
     try {
-      await requestPanel(
+      const result = await requestPanel(
         'plan.edit',
         { ...action, day: state.agenda?.today || '' },
         { timeoutMs: 28000 },
       )
       if (action.op !== 'tab') await fetchData()
-      if (text) toast(text)
+      if (result.undoId)
+        showToast(text || '已保存', () => mutate({ op: 'revert', value: result.undoId }, '已撤销'))
+      else if (text) toast(text)
       return true
     } catch (err) {
       toast('未保存 · ' + (err?.message || '请刷新后重试'))
@@ -945,7 +1108,7 @@ export function mountPlanner(rail, toast) {
           ? '左右滑动看整周'
           : '上海时间'
         : ''
-    fitRows()
+    applyLayout()
     if (persist) restored = true
     if (persist) void mutate({ op: 'tab', key: surface, value })
     if (value === 'agenda') {
@@ -962,11 +1125,44 @@ export function mountPlanner(rail, toast) {
       return
     }
     if (b.dataset.topic) {
+      evening = false
+      if (prefs.folded) setLayout('folded', false)
       void mutate({ op: 'add', key: b.dataset.topic }, '已加入今日清单')
       return
     }
     const op = b.dataset.plan,
       key = b.dataset.id
+    if (op === 'details') {
+      expanded = expanded === key ? '' : key
+      renderRows()
+      return
+    }
+    if (op === 'meeting') {
+      const meeting = state.agenda.days.flatMap((d) => d.meetings).find((m) => m.id === key)
+      if (!meeting) {
+        const date =
+          Object.hasOwn(state.agenda.linkedDates || {}, key) && state.agenda.linkedDates[key]
+        if (!date) return toast('关联会议已不在议程中')
+        if (tab !== 'agenda') showTab('agenda', true)
+        if (prefs.calendarFolded) setLayout('calendarFolded', false)
+        state.selectedMeetingKey = date + '/' + key
+        navigate(date)
+        return
+      }
+      state.selectedMeetingKey = meeting.editKey || meeting.date + '/' + meeting.id
+      if (tab !== 'agenda') showTab('agenda', true)
+      if (prefs.calendarFolded) setLayout('calendarFolded', false)
+      renderInspectorOnly()
+      return
+    }
+    if (op === 'detach') {
+      void mutate({ op: 'link', key, value: '' }, '已解绑群聊')
+      return
+    }
+    if (op === 'add') {
+      evening = false
+      if (prefs.folded) setLayout('folded', false)
+    }
     if (op === 'link') {
       openLinks(key)
       return
@@ -974,24 +1170,127 @@ export function mountPlanner(rail, toast) {
     if (b.type === 'checkbox') b.disabled = true
     void mutate(
       { op, key },
-      op === 'complete' ? '已移入「已完成」' : op === 'add' ? '已加入今日清单' : '',
+      {
+        complete: '已移入「已完成」',
+        add: '已加入今日清单',
+        delete: '已删掉',
+        keep: '已仅留待办',
+        keepOverdue: '历史逾期已仅留待办',
+        remove: '已移出今日',
+      }[op],
     )
   })
   byId('evening').onclick = () => {
     evening = !evening
-    byId('deliveries').scrollTop = 0
+    byId('today-body').scrollTop = 0
     renderRows()
   }
   byId('expand').onclick = () => {
-    const large = byId('today').classList.toggle('large')
-    byId('expand').textContent = large ? '收起' : '展开'
-    fitRows()
-    calendar?.updateSize()
+    if (!prefs.folded) {
+      inboxOpen = false
+      quick.hidden = true
+      renderInbox()
+    }
+    setLayout('folded', !prefs.folded)
+  }
+  byId('cal-fold').onclick = () => setLayout('calendarFolded', !prefs.calendarFolded)
+  const splitter = byId('splitter')
+  splitter.onkeydown = (e) => {
+    if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return
+    e.preventDefault()
+    setLayout(
+      'height',
+      e.key === 'Home'
+        ? 220
+        : e.key === 'End'
+          ? 680
+          : prefs.height + (e.key === 'ArrowUp' ? -20 : 20),
+    )
+  }
+  function capture(e, handle, move, finish) {
+    e.preventDefault()
+    dragging = true
+    handle.setPointerCapture(e.pointerId)
+    document.body.classList.add('reordering')
+    handle.onpointermove = move
+    const end = (event) => {
+      if (event.pointerId !== e.pointerId) return
+      handle.onpointermove =
+        handle.onpointerup =
+        handle.onpointercancel =
+        handle.onlostpointercapture =
+          null
+      document.body.classList.remove('reordering')
+      finish(event.type === 'pointerup')
+      release()
+    }
+    handle.onpointerup = handle.onpointercancel = handle.onlostpointercapture = end
+  }
+  splitter.onpointerdown = (e) => {
+    if (e.button !== 0) return
+    const start = prefs.height
+    let height = start
+    capture(
+      e,
+      splitter,
+      (event) => {
+        height = layout({ height: start + event.clientY - e.clientY }).height
+        byId('grid-wrap').style.height = height + 'px'
+        splitter.setAttribute('aria-valuenow', height)
+      },
+      (commit) => (commit ? setLayout('height', height) : applyLayout()),
+    )
+  }
+  byId('deliveries').onpointerdown = (e) => {
+    const handle = e.target.closest('[data-sort]')
+    if (!handle || e.button !== 0) return
+    const source = handle.closest('.delivery')
+    const rows = Array.from(byId('deliveries').querySelectorAll('.delivery:not(.delivered)'))
+    const box = rail && tab === 'agenda' ? document.scrollingElement : byId('today-body')
+    let target,
+      after,
+      frame,
+      y = e.clientY
+    const clear = () => target?.classList.remove('insert-before', 'insert-after')
+    function track() {
+      const bounds =
+        box === document.scrollingElement
+          ? { top: 0, bottom: innerHeight }
+          : box.getBoundingClientRect()
+      if (y < bounds.top + 26) box.scrollTop -= 8
+      if (y > bounds.bottom - 26) box.scrollTop += 8
+      clear()
+      target = rows.find((r) => r.getBoundingClientRect().bottom > y) || rows.at(-1)
+      const rect = target.getBoundingClientRect()
+      after = y > rect.top + rect.height / 2
+      if (target !== source) target.classList.add(after ? 'insert-after' : 'insert-before')
+      frame = requestAnimationFrame(track)
+    }
+    source.classList.add('moving')
+    capture(
+      e,
+      handle,
+      (event) => {
+        y = event.clientY
+        if (!frame) track()
+      },
+      (commit) => {
+        cancelAnimationFrame(frame)
+        clear()
+        source.classList.remove('moving')
+        if (commit && target && target !== source)
+          void mutate(
+            { op: 'move', key: handle.dataset.sort, value: target.dataset.row, after },
+            '顺序已保存',
+          )
+      },
+    )
   }
   byId('rule').onclick = () => {
     state.showPolicy = !state.showPolicy
     renderPolicyDrawer()
-    byId('flow').scrollTop = 0
+    if (rail && state.showPolicy) byId('flow').scrollIntoView({ block: 'start' })
+    else byId('flow').scrollTop = 0
   }
   byId('sync').onclick = () => void fetchData(true)
   function navigate(date) {
@@ -1021,7 +1320,12 @@ export function mountPlanner(rail, toast) {
   const wrap = byId('grid-wrap')
   function pinAxis() {
     const axis = byId('week-axis')
-    if (!rail || !wrap.classList.contains('week-rail') || tab !== 'agenda') {
+    if (
+      !rail ||
+      prefs.calendarFolded ||
+      !wrap.classList.contains('week-rail') ||
+      tab !== 'agenda'
+    ) {
       axis.hidden = true
       return
     }
@@ -1287,6 +1591,7 @@ export function mountPlanner(rail, toast) {
         a.days = group(events, live, dates)
       }
       state.agenda = a
+      if (!dragging) prefs = layout(a.layouts[surface])
       if (!restored) {
         restored = true
         showTab(a.tabs[surface] || 'chat')
@@ -1345,7 +1650,8 @@ export function mountPlanner(rail, toast) {
   return {
     refresh: fetchData,
     dispose() {
-      window.removeEventListener('resize', fitRows)
+      window.removeEventListener('pointerup', release)
+      window.removeEventListener('pointercancel', release)
       observer.disconnect()
       tabSub.dispose()
       sub.dispose()
